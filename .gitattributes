@@ -1,0 +1,12 @@
+# Store and check out text files with LF line endings on every platform.
+# CodeBuild runs the buildspecs under bash, which rejects CRLF.
+* text=auto eol=lf
+
+*.tf      text eol=lf
+*.hcl     text eol=lf
+*.yaml    text eol=lf
+*.yml     text eol=lf
+*.md      text eol=lf
+*.py      text eol=lf
+*.json    text eol=lf
+Makefile  text eol=lf

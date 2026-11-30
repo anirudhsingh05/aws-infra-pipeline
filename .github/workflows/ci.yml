@@ -1,0 +1,88 @@
+---
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TERRAFORM_VERSION: "1.17.2"
+  TERRAGRUNT_VERSION: "1.2.3"
+
+jobs:
+  terraform:
+    name: Terraform fmt and validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform validate (modules and pipeline)
+        run: |
+          set -euo pipefail
+          for dir in modules/* infra/pipeline; do
+            echo "::group::validate ${dir}"
+            terraform -chdir="${dir}" init -backend=false -input=false -no-color
+            terraform -chdir="${dir}" validate -no-color
+            echo "::endgroup::"
+          done
+
+  terragrunt:
+    name: Terragrunt format and unit graph
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Terragrunt
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /usr/local/bin/terragrunt \
+            "https://github.com/gruntwork-io/terragrunt/releases/download/v${TERRAGRUNT_VERSION}/terragrunt_linux_amd64"
+          chmod +x /usr/local/bin/terragrunt
+          terragrunt --version
+
+      - name: hcl format
+        run: terragrunt hcl fmt --check
+
+      - name: unit discovery and dependency graph
+        run: |
+          set -euo pipefail
+          for env in environments/*/; do
+            echo "::group::${env}"
+            (cd "${env}" && terragrunt find --json --dependencies --no-filters-file)
+            echo "::endgroup::"
+          done
+
+  buildspecs:
+    name: Buildspec lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install linters
+        run: pip install pyyaml yamllint
+
+      - name: yamllint
+        run: yamllint -c .yamllint.yml ci/buildspecs .github
+
+      - name: bash and embedded python syntax
+        run: python tools/check_buildspecs.py

@@ -1,0 +1,36 @@
+# Copy to terraform.tfvars and fill in. terraform.tfvars is git-ignored.
+
+name           = "infra"
+region         = "ap-south-1"
+connection_arn = "arn:aws:codeconnections:ap-south-1:123456789012:connection/00000000-0000-0000-0000-000000000000"
+repository     = "your-github-user/aws-infra-pipeline"
+branch         = "main"
+
+environments = [
+  {
+    key            = "dev"
+    stage_name     = "Dev"
+    env_path       = "environments/dev"
+    target_account = "123456789012"
+    state_bucket   = "infra-dev-tfstate-123456789012"
+    bootstrap      = true # first run only; set to false after the first successful CommitBaseline
+    resource_prefixes = {
+      ecr = ["dev/"]
+      s3  = ["infra-dev-"]
+      sqs = ["infra-dev-"]
+    }
+  },
+  {
+    key            = "stage"
+    stage_name     = "Stage"
+    env_path       = "environments/stage"
+    target_account = "123456789012"
+    state_bucket   = "infra-stage-tfstate-123456789012"
+    bootstrap      = true
+    resource_prefixes = {
+      ecr = ["stage/"]
+      s3  = ["infra-stage-"]
+      sqs = ["infra-stage-"]
+    }
+  },
+]
