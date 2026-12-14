@@ -1,10 +1,75 @@
 # Test report
 
-All tests ran against a real AWS CodePipeline in a sandbox account (`ap-south-1`), source on GitHub, two environments (named `poc-dev` / `poc-stage` during testing, stages `PocDev` / `PocStage`), Terraform 1.17.2, Terragrunt 1.2.3, CodeBuild image Amazon Linux 2023 standard 5.0. Approvals were given through the console and the CLI. Each test was a commit to `main`; the commit history of this repository shows the test commits (`test1:` … `test12:`).
+The design was tested twice.
 
-The test resources were destroyed afterwards (see [Cleanup](#cleanup)).
+- **Current design** (one pipeline per environment, Source → Plan → Approval → Apply, logic in `ci/scripts/`): run on two existing environment pipelines in a separate AWS organization, plus a local dry run on this repository.
+- **Original design** (one pipeline, one stage per environment with seven actions, logic inline in four buildspecs): 18 scenarios on a sandbox pipeline built from this repository.
 
-## Summary
+The change-detection, planning and verification logic is the same in both. The original-design tests are the larger scenario set; the current-design tests check the new pipeline shape on real environments and found three defects the first set did not reach.
+
+## Current design
+
+### Environment
+
+Two existing environment pipelines (`ap-south-1`) with the stages Source, Plan, Approval and Apply, deploying environments of **72** and **10** Terragrunt units into their own accounts. Terraform 1.17.1, Terragrunt 1.2.1, CodeBuild image Amazon Linux 2023 standard 5.0. The pipelines were switched to the scripts by replacing the CodeBuild buildspecs and adding the namespaces and action variables `infra/pipeline` sets here, and switched back after the test series.
+
+### Test series (both pipelines, identical results)
+
+At this point destroys still had their own approval, as two extra stages (`ApproveDestroy`, `ApplyDestroy`) skipped unless the Plan reported `DESTROY_REQUIRED=true`. Each step was one commit on a test branch.
+
+| # | Change | Result |
+|---|---|---|
+| C1 | Scripts only | Baseline found in the pipeline history (a run from before the switch counted). 0 units planned, destroy stages **Skipped**. |
+| C2 | Add a throwaway SQS unit | 1 unit (added). Plan `2 to add, 0 to change, 0 to destroy`; Apply created the queue and its policy, nothing else. |
+| C3 | Change a tag on it | 1 unit (changed). 2 in-place updates. |
+| C4 | Delete the unit | 0 units, 1 removed. The destroy approval waited for a person; ApplyDestroy destroyed the 2 resources from the baseline configuration. |
+| C5 | Release the same commit again | `noop`, nothing planned. |
+
+After every run, the next run's baseline was the commit just deployed, including runs whose destroy stages were skipped. The pipelines, CodeBuild projects and IAM were then restored from a backup, and the test unit's state was deleted.
+
+### Rollout with destroys in Apply
+
+The extra destroy stages were then removed: one approval covers changes and destroys, and Apply runs the destroys after the changes (the current design). The pipelines ran on `main`:
+
+| Environment | Commits since its baseline | Planned | Applied |
+|---|---|---|---|
+| 72 units | scripts and docs only | **0 of 72** (`incremental`, 7 files ignored) | nothing |
+| 10 units | one unit's `config.hcl` changed | **1 of 10** | 27 resources added, nothing else touched |
+| 72 units (later merge) | one unit's config, plus a config file another unit reads, plus an unrelated unit | **3 of 72**, each with its reason (`changed …`) | see findings |
+
+Before this change, these pipelines planned and applied every unit on every run.
+
+### Local dry run on this repository
+
+`ci/scripts/resolve.sh` run without AWS (`BASELINE_OVERRIDE`) on test commits in `environments/dev`:
+
+| Change | Selected | Native cross-check |
+|---|---|---|
+| `ecr-app1/config.hcl` | `ecr-app1`, `ecr-app2` (downstream) | pass |
+| `README.md` only | 0 units, `README.md` ignored | pass |
+| comment in `modules/sqs/main.tf` | `sqs-events` (the only unit using the module) | pass |
+| delete `sqs-events` | 0 units, 1 removed (`destroy-candidate`) | pass |
+| same commit again | `noop` | skipped |
+
+### Defects found and fixed
+
+| Defect | Fix |
+|---|---|
+| A failed `sts:AssumeRole` was not caught: `read … <<< "$(aws sts assume-role …)"` hides the failure from `set -e`. With the target role in the same account as CodeBuild, the account check passed and the build went on with the CodeBuild role, failing later with an unrelated permission error. | `assume_target_role` in `common.sh` stops when the call fails, returns no credentials, or lands in the wrong account. |
+| With `BASELINE_OVERRIDE`, Apply still checked "never move the baseline backwards" against the history baseline. When the last successful run had deployed a commit from another branch, Apply refused a valid deployment. | Under an override, both baseline checks use the override commit. |
+| A 72-unit environment timed out provider handshakes when every unit started its own provider at once. | `TG_PARALLELISM=4` and a shared provider cache are the defaults. |
+
+### Findings
+
+- **The pipeline definition is part of the contract.** When only the buildspecs were updated and the pipeline definition lost its namespaces and action variables, every run failed at the first script with `PIPELINE_EXECUTION_ID is required`, before anything was planned. `infra/pipeline` sets them; [ci/scripts/README.md](../ci/scripts/README.md#pipeline-configuration) lists them.
+- **Units that read Kubernetes need network access to the cluster.** With the CodeBuild projects outside the VPC, a unit using the Kubernetes provider failed to plan with `dial tcp 10.x.x.x:443: i/o timeout` against a private EKS endpoint. Change detection itself was unaffected.
+- **Invalid HCL stops the Plan, not the pipeline's correctness.** A merge with an unquoted string in a `config.hcl` failed at Plan (`Missing item separator`); nothing was applied, and the next run re-selected the same units.
+
+## Original design
+
+Ran against a real AWS CodePipeline in a sandbox account (`ap-south-1`), source on GitHub, two environments (named `poc-dev` / `poc-stage` during testing, stages `PocDev` / `PocStage`), Terraform 1.17.2, Terragrunt 1.2.3, CodeBuild image Amazon Linux 2023 standard 5.0. Approvals were given through the console and the CLI. Each test was a commit to `main`; the commit history of this repository shows the test commits (`test1:` … `test12:`). Step names below (`Resolve`, `CommitBaseline`, `ApproveDestroy`) are the original design's; their logic now lives in `resolve.sh`, `verify.sh` and `apply.sh`.
+
+### Summary
 
 | # | Scenario | Result |
 |---|---|---|
@@ -27,7 +92,7 @@ The test resources were destroyed afterwards (see [Cleanup](#cleanup)).
 | 17 | Delete several units with dependencies, both environments | Passed |
 | 18 | Destroy gate with nothing to destroy | Passed |
 
-## Details
+### Details
 
 **1. Bootstrap.** `BOOTSTRAP=true` on both Resolve actions. Every unit planned, approved and applied in each environment. `CommitBaseline` succeeded, which made that commit the baseline. Bootstrap was then switched off.
 
@@ -67,7 +132,7 @@ The test resources were destroyed afterwards (see [Cleanup](#cleanup)).
 
 **18. Empty destroy gate.** On every run without removals, `ApproveDestroy` reported `Destroy required: false` and `ApplyDestroy` succeeded without doing anything.
 
-## Defects found and fixed during testing
+### Defects found and fixed during testing
 
 | Defect | Fix |
 |---|---|
@@ -78,7 +143,7 @@ The test resources were destroyed afterwards (see [Cleanup](#cleanup)).
 | Path normalization for files outside the working directory (design phase) broke module and cross-environment detection | Fixed before the pipeline was built |
 | Deleting a unit with remaining dependents was not caught (design phase): Terragrunt silently drops a missing dependency | Checked against the baseline graph and the dependent's HCL |
 
-## Findings that shaped the design
+### Findings that shaped the design
 
 - Native `terragrunt find --filter '[base...source]'` missed non-`.tf` module files and files read in `inputs`, reported renames as add plus delete, and was not scoped to one environment.
 - CodePipeline history is a workable baseline store, with the limits listed in [architecture.md](architecture.md#known-limitations).
@@ -86,10 +151,10 @@ The test resources were destroyed afterwards (see [Cleanup](#cleanup)).
 
 ## Not tested
 
-- `BASELINE_OVERRIDE`, `FULL_MODE`, `ACK_RENAMED_UNITS` after a real state migration, and the abandoned-Apply guard (`ACK_PARTIAL_APPLY`).
-- Cross-account target roles (all environments ran in one account).
-- `infra/pipeline` Terraform: written after the tests to replace the setup scripts used during testing; it is formatted and validated (`terraform validate`), but not yet applied.
+- Destroying a removed unit from inside the **Apply** stage (the current design). Destroys ran on AWS in the current-design series (test C4, separate destroy stage) and in the original-design tests 15 and 17; Apply now calls the same per-unit destroy code after the changes.
+- `infra/pipeline` for the current design: formatted and validated (`terraform validate`), not applied. The pipeline settings it creates (namespaces, action variables, approval message, history permission) are the ones used on the current-design test pipelines.
+- `FULL_MODE`, `ACK_RENAMED_UNITS` after a real state migration, and the abandoned-Apply guard (`ACK_PARTIAL_APPLY`).
 
-## Cleanup
+## Cleanup (original design)
 
 Destroyed after testing: the pipeline, the four CodeBuild projects and their log groups, the artifact and state buckets (all versions), every ECR repository, bucket and queue created by the pipeline, and the connection. The six IAM roles could not be deleted (organization SCP); their policies were replaced with an explicit deny-all and they are tagged `Status=decommissioned-delete-me`.

@@ -1,41 +1,41 @@
 ############################################################################
-# Delivery pipeline for change-aware Terragrunt deployments.
+# Delivery pipelines for change-aware Terragrunt deployments.
 #
-# One CodePipeline (V2, QUEUED). One stage per environment, in order, each with
-# Resolve -> Plan -> Approve -> Apply -> ApproveDestroy -> ApplyDestroy -> CommitBaseline.
-# The baseline of an environment is the source commit of the last execution whose
-# CommitBaseline action in that stage succeeded, read back from CodePipeline's own
-# history. Nothing else stores it.
+# One CodePipeline (V2) per environment: Source -> Plan -> Approval -> Apply.
+# Plan selects only the units changed since the environment's baseline and also
+# makes destroy plans for removed units; the one Approval covers both; Apply
+# applies the changes, then the destroys. The baseline is the source commit of
+# the pipeline's last execution whose Apply succeeded, read back from
+# CodePipeline's own history. Nothing else stores it.
 ############################################################################
 
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
 
 locals {
-  account_id    = data.aws_caller_identity.current.account_id
-  partition     = data.aws_partition.current.partition
-  pipeline_name = "${var.name}-iac"
-  pipeline_arn  = "arn:${local.partition}:codepipeline:${var.region}:${local.account_id}:${local.pipeline_name}"
-
-  # Action names are part of the contract with the buildspecs. Do not rename.
-  actions = {
-    resolve        = "Resolve"
-    plan           = "Plan"
-    approve        = "Approve"
-    apply          = "Apply"
-    approve_delete = "ApproveDestroy"
-    apply_delete   = "ApplyDestroy"
-    commit         = "CommitBaseline"
-  }
-
-  projects = {
-    resolve = { buildspec = "ci/buildspecs/buildspec-resolve.yaml", role = "meta" }
-    plan    = { buildspec = "ci/buildspecs/buildspec-plan-selective.yaml", role = "plan" }
-    apply   = { buildspec = "ci/buildspecs/buildspec-apply-selective.yaml", role = "apply" }
-    commit  = { buildspec = "ci/buildspecs/buildspec-commit-baseline.yaml", role = "meta" }
-  }
+  account_id = data.aws_caller_identity.current.account_id
+  partition  = data.aws_partition.current.partition
 
   envs = { for e in var.environments : e.key => e }
+
+  pipeline_names = { for k, e in local.envs : k => "${var.name}-${k}" }
+  pipeline_arns  = { for k, n in local.pipeline_names : k => "arn:${local.partition}:codepipeline:${var.region}:${local.account_id}:${n}" }
+
+  # One plan and one apply project per environment. Project-level variables
+  # carry everything that is fixed for the environment.
+  buildspecs = {
+    plan  = "ci/buildspecs/buildspec-plan.yaml"
+    apply = "ci/buildspecs/buildspec-apply.yaml"
+  }
+  builds = merge([
+    for k, e in local.envs : {
+      for kind, spec in local.buildspecs : "${k}-${kind}" => {
+        env       = k
+        kind      = kind
+        buildspec = spec
+      }
+    }
+  ]...)
 
   managed_target_envs = { for k, e in local.envs : k => e if e.target_role_arn == "" }
 
@@ -117,20 +117,20 @@ resource "aws_s3_bucket_policy" "artifacts" {
 }
 
 # --------------------------------------------------------------------------
-# CodeBuild projects
+# CodeBuild projects: <name>-<env>-plan and <name>-<env>-apply
 # --------------------------------------------------------------------------
 resource "aws_cloudwatch_log_group" "build" {
-  for_each          = local.projects
+  for_each          = local.builds
   name              = "/aws/codebuild/${var.name}-${each.key}"
   retention_in_days = var.log_retention_days
 }
 
 resource "aws_codebuild_project" "this" {
-  for_each = local.projects
+  for_each = local.builds
 
   name          = "${var.name}-${each.key}"
-  description   = "Change-aware Terragrunt deployment: ${each.key} step"
-  service_role  = aws_iam_role.codebuild[each.value.role].arn
+  description   = "Change-aware Terragrunt deployment: ${each.value.kind} for ${each.value.env}"
+  service_role  = aws_iam_role.codebuild[each.key].arn
   build_timeout = 60
 
   source {
@@ -147,14 +147,18 @@ resource "aws_codebuild_project" "this" {
     image        = var.codebuild_image
     compute_type = var.codebuild_compute_type
 
-    environment_variable {
-      name  = "TERRAFORM_VERSION"
-      value = var.terraform_version
-    }
-
-    environment_variable {
-      name  = "TERRAGRUNT_VERSION"
-      value = var.terragrunt_version
+    dynamic "environment_variable" {
+      for_each = {
+        ENV_PATH           = local.envs[each.value.env].env_path
+        TARGET_ROLE_ARN    = local.target_role_arns[each.value.env]
+        TARGET_ACCOUNT_ID  = local.envs[each.value.env].target_account
+        TERRAFORM_VERSION  = var.terraform_version
+        TERRAGRUNT_VERSION = var.terragrunt_version
+      }
+      content {
+        name  = environment_variable.key
+        value = environment_variable.value
+      }
     }
   }
 

@@ -1,0 +1,66 @@
+---
+# PLAN stage of an environment pipeline. The logic lives in ci/scripts/; this file only wires
+# the CodeBuild phases.
+#
+#   install    install-tools.sh   pinned, verified Terraform and Terragrunt
+#   pre_build  resolve.sh         CodeBuild role only: baseline from CodePipeline history,
+#                                 git diff, impact analysis -> manifest.json
+#   build      plan.sh            target role: saved plans for the selected units, destroy
+#                                 plans for removed units -> plan-result.json
+#
+# Project environment variables (set by infra/pipeline): ENV_PATH, TERRAFORM_VERSION,
+#   TERRAGRUNT_VERSION, TARGET_ROLE_ARN, TARGET_ACCOUNT_ID
+# Action environment variables (set by infra/pipeline on the Plan action):
+#   PIPELINE_NAME          name of this pipeline
+#   PIPELINE_EXECUTION_ID  #{codepipeline.PipelineExecutionId}
+#   SOURCE_COMMIT          #{SourceVariables.CommitId}
+# Optional switches: see ci/scripts/README.md (BOOTSTRAP, BASELINE_OVERRIDE, FULL_MODE, ...)
+#
+# The Plan action has the namespace PlanVars, so the Approval message and the Apply action can
+# read the exported variables (for example #{PlanVars.DESTROY_COUNT}).
+
+version: 0.2
+
+env:
+  shell: bash
+  exported-variables:
+    - RESOLVE_MODE
+    - UNIT_COUNT
+    - ADDED_COUNT
+    - DESTROY_COUNT
+    - BASELINE_COMMIT
+    - MANIFEST_SHA256
+    - PLAN_RESULT_SHA256
+    - APPLY_REQUIRED
+    - DESTROY_REQUIRED
+
+phases:
+  install:
+    commands:
+      - bash ci/scripts/install-tools.sh
+
+  pre_build:
+    commands:
+      - bash ci/scripts/resolve.sh
+
+  build:
+    commands:
+      - bash ci/scripts/plan.sh
+      # Publish the results as CodePipeline output variables (see exported-variables).
+      - set -a; . /tmp/ci-state/resolve.env; . /tmp/ci-state/plan.env; set +a
+
+artifacts:
+  base-directory: plan-output
+  files:
+    - manifest.json
+    - manifest.sha256
+    - plan-result.json
+    - plan-result.sha256
+    - plan.txt
+    - destroy-plan.txt
+    - tg-plans.tar.gz
+    - tg-destroy-plans.tar.gz
+    - plans.sha256
+    - source.sha256
+    - env.txt
+  discard-paths: yes

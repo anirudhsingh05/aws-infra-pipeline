@@ -1,69 +1,66 @@
 ############################################################################
-# The pipeline. Variable namespaces and artifact names are per environment
-# because CodePipeline requires both to be unique within a pipeline.
+# One pipeline per environment: Source -> Plan -> Approval -> Apply.
+#
+# The namespaces, action variables and action names below are the contract
+# with ci/scripts: the scripts read PIPELINE_NAME, PIPELINE_EXECUTION_ID and
+# the PlanVars hashes from them, and find the baseline by the action names
+# "Plan" and "Apply". Do not rename them after the first run.
 ############################################################################
 
 locals {
-  stage_cfg = {
+  action_vars = {
     for k, e in local.envs : k => {
-      ns_resolve = "Resolve${title(k)}"
-      ns_plan    = "Plan${title(k)}"
-      manifest   = "ManifestOutput${title(k)}"
-      plan       = "PlanOutput${title(k)}"
-
-      resolve_vars = merge(
+      plan = merge(
         {
-          ENV_PATH              = e.env_path
-          PIPELINE_NAME         = local.pipeline_name
-          PIPELINE_STAGE_NAME   = e.stage_name
+          PIPELINE_NAME         = local.pipeline_names[k]
           PIPELINE_EXECUTION_ID = "#{codepipeline.PipelineExecutionId}"
           SOURCE_COMMIT         = "#{SourceVariables.CommitId}"
         },
         e.bootstrap ? { BOOTSTRAP = "true" } : {},
+        e.plan_variables,
       )
-
-      plan_vars = {
-        ENV_PATH               = e.env_path
-        PIPELINE_EXECUTION_ID  = "#{codepipeline.PipelineExecutionId}"
-        TARGET_ROLE_ARN        = local.target_role_arns[k]
-        TARGET_ACCOUNT_ID      = e.target_account
-        MANIFEST_ARTIFACT_NAME = "ManifestOutput${title(k)}"
-      }
-
-      apply_vars = {
-        ENV_PATH                    = e.env_path
-        PIPELINE_NAME               = local.pipeline_name
-        PIPELINE_STAGE_NAME         = e.stage_name
+      apply = {
+        PIPELINE_NAME               = local.pipeline_names[k]
         PIPELINE_EXECUTION_ID       = "#{codepipeline.PipelineExecutionId}"
-        TARGET_ROLE_ARN             = local.target_role_arns[k]
-        TARGET_ACCOUNT_ID           = e.target_account
-        EXPECTED_MANIFEST_SHA256    = "#{Plan${title(k)}.MANIFEST_SHA256}"
-        EXPECTED_PLAN_RESULT_SHA256 = "#{Plan${title(k)}.PLAN_RESULT_SHA256}"
-        PLAN_ARTIFACT_NAME          = "PlanOutput${title(k)}"
-      }
-
-      commit_vars = {
-        ENV_PATH                    = e.env_path
-        PIPELINE_NAME               = local.pipeline_name
-        PIPELINE_STAGE_NAME         = e.stage_name
-        PIPELINE_EXECUTION_ID       = "#{codepipeline.PipelineExecutionId}"
-        EXPECTED_MANIFEST_SHA256    = "#{Plan${title(k)}.MANIFEST_SHA256}"
-        EXPECTED_PLAN_RESULT_SHA256 = "#{Plan${title(k)}.PLAN_RESULT_SHA256}"
-        PLAN_ARTIFACT_NAME          = "PlanOutput${title(k)}"
+        EXPECTED_MANIFEST_SHA256    = "#{PlanVars.MANIFEST_SHA256}"
+        EXPECTED_PLAN_RESULT_SHA256 = "#{PlanVars.PLAN_RESULT_SHA256}"
+        PLAN_ARTIFACT_NAME          = "PlanOutput"
       }
     }
+  }
+
+  trigger_paths = {
+    for k, e in local.envs : k => length(e.trigger_paths) > 0 ? e.trigger_paths : ["${e.env_path}/**", "modules/**"]
   }
 }
 
 resource "aws_codepipeline" "this" {
-  name           = local.pipeline_name
+  for_each = local.envs
+
+  name           = local.pipeline_names[each.key]
   role_arn       = aws_iam_role.pipeline.arn
   pipeline_type  = "V2"
-  execution_mode = "QUEUED"
+  execution_mode = var.execution_mode
 
   artifact_store {
     type     = "S3"
     location = aws_s3_bucket.artifacts.bucket
+  }
+
+  # Start only for commits that touch this environment or a shared module.
+  trigger {
+    provider_type = "CodeStarSourceConnection"
+    git_configuration {
+      source_action_name = "Source"
+      push {
+        branches {
+          includes = [var.branch]
+        }
+        file_paths {
+          includes = local.trigger_paths[each.key]
+        }
+      }
+    }
   }
 
   stage {
@@ -82,124 +79,72 @@ resource "aws_codepipeline" "this" {
         ConnectionArn        = var.connection_arn
         FullRepositoryId     = var.repository
         BranchName           = var.branch
-        OutputArtifactFormat = "CODEBUILD_CLONE_REF" # full clone: Resolve needs Git history
+        OutputArtifactFormat = "CODEBUILD_CLONE_REF" # full clone: the baseline diff needs Git history
         DetectChanges        = "true"
       }
     }
   }
 
-  dynamic "stage" {
-    for_each = var.environments
-    iterator = env
+  stage {
+    name = "Plan"
 
-    content {
-      name = env.value.stage_name
+    action {
+      name             = "Plan"
+      category         = "Build"
+      owner            = "AWS"
+      provider         = "CodeBuild"
+      version          = "1"
+      namespace        = "PlanVars"
+      input_artifacts  = ["SourceOutput"]
+      output_artifacts = ["PlanOutput"]
 
-      action {
-        name             = local.actions.resolve
-        category         = "Build"
-        owner            = "AWS"
-        provider         = "CodeBuild"
-        version          = "1"
-        run_order        = 1
-        namespace        = local.stage_cfg[env.value.key].ns_resolve
-        input_artifacts  = ["SourceOutput"]
-        output_artifacts = [local.stage_cfg[env.value.key].manifest]
-        configuration = {
-          ProjectName          = aws_codebuild_project.this["resolve"].name
-          PrimarySource        = "SourceOutput"
-          EnvironmentVariables = jsonencode([for n, v in local.stage_cfg[env.value.key].resolve_vars : { name = n, value = v, type = "PLAINTEXT" }])
-        }
+      configuration = {
+        ProjectName          = aws_codebuild_project.this["${each.key}-plan"].name
+        EnvironmentVariables = jsonencode([for n, v in local.action_vars[each.key].plan : { name = n, value = v, type = "PLAINTEXT" }])
       }
+    }
+  }
 
-      action {
-        name             = local.actions.plan
-        category         = "Build"
-        owner            = "AWS"
-        provider         = "CodeBuild"
-        version          = "1"
-        run_order        = 2
-        namespace        = local.stage_cfg[env.value.key].ns_plan
-        input_artifacts  = ["SourceOutput", local.stage_cfg[env.value.key].manifest]
-        output_artifacts = [local.stage_cfg[env.value.key].plan]
-        configuration = {
-          ProjectName          = aws_codebuild_project.this["plan"].name
-          PrimarySource        = "SourceOutput"
-          EnvironmentVariables = jsonencode([for n, v in local.stage_cfg[env.value.key].plan_vars : { name = n, value = v, type = "PLAINTEXT" }])
-        }
-      }
+  stage {
+    name = "Approval"
 
-      action {
-        name               = local.actions.approve
-        category           = "Approval"
-        owner              = "AWS"
-        provider           = "Manual"
-        version            = "1"
-        run_order          = 3
-        timeout_in_minutes = var.approval_timeout_minutes
-        configuration = merge(
-          { CustomData = "Deploy ${env.value.key}: #{${local.stage_cfg[env.value.key].ns_resolve}.UNIT_COUNT} unit(s), apply required: #{${local.stage_cfg[env.value.key].ns_plan}.APPLY_REQUIRED}. Manifest #{${local.stage_cfg[env.value.key].ns_plan}.MANIFEST_SHA256}" },
-          var.approval_sns_topic_arn == "" ? {} : { NotificationArn = var.approval_sns_topic_arn },
-        )
-      }
+    action {
+      name               = "Approve"
+      category           = "Approval"
+      owner              = "AWS"
+      provider           = "Manual"
+      version            = "1"
+      timeout_in_minutes = var.approval_timeout_minutes
 
-      action {
-        name            = local.actions.apply
-        category        = "Build"
-        owner           = "AWS"
-        provider        = "CodeBuild"
-        version         = "1"
-        run_order       = 4
-        input_artifacts = ["SourceOutput", local.stage_cfg[env.value.key].plan]
-        configuration = {
-          ProjectName          = aws_codebuild_project.this["apply"].name
-          PrimarySource        = "SourceOutput"
-          EnvironmentVariables = jsonencode([for n, v in merge(local.stage_cfg[env.value.key].apply_vars, { APPLY_MODE = "changes" }) : { name = n, value = v, type = "PLAINTEXT" }])
-        }
-      }
+      configuration = merge(
+        {
+          CustomData = join(" ", [
+            "${each.key} (account ${each.value.target_account}):",
+            "#{PlanVars.UNIT_COUNT} unit(s) planned, #{PlanVars.DESTROY_COUNT} removed unit(s), DESTROY=#{PlanVars.DESTROY_REQUIRED}.",
+            "Mode #{PlanVars.RESOLVE_MODE}, baseline #{PlanVars.BASELINE_COMMIT}.",
+            "Review the plan and destroy plan in the Plan build log before approving.",
+          ])
+        },
+        var.approval_sns_topic_arn == "" ? {} : { NotificationArn = var.approval_sns_topic_arn },
+      )
+    }
+  }
 
-      action {
-        name               = local.actions.approve_delete
-        category           = "Approval"
-        owner              = "AWS"
-        provider           = "Manual"
-        version            = "1"
-        run_order          = 5
-        timeout_in_minutes = var.approval_timeout_minutes
-        configuration = merge(
-          { CustomData = "DESTROY gate for ${env.value.key}. Destroy required: #{${local.stage_cfg[env.value.key].ns_plan}.DESTROY_REQUIRED} (false = nothing will be destroyed). Removed units: #{${local.stage_cfg[env.value.key].ns_resolve}.DESTROY_COUNT}" },
-          var.approval_sns_topic_arn == "" ? {} : { NotificationArn = var.approval_sns_topic_arn },
-        )
-      }
+  stage {
+    name = "Apply"
 
-      action {
-        name            = local.actions.apply_delete
-        category        = "Build"
-        owner           = "AWS"
-        provider        = "CodeBuild"
-        version         = "1"
-        run_order       = 6
-        input_artifacts = ["SourceOutput", local.stage_cfg[env.value.key].plan]
-        configuration = {
-          ProjectName          = aws_codebuild_project.this["apply"].name
-          PrimarySource        = "SourceOutput"
-          EnvironmentVariables = jsonencode([for n, v in merge(local.stage_cfg[env.value.key].apply_vars, { APPLY_MODE = "destroy" }) : { name = n, value = v, type = "PLAINTEXT" }])
-        }
-      }
+    action {
+      name            = "Apply"
+      category        = "Build"
+      owner           = "AWS"
+      provider        = "CodeBuild"
+      version         = "1"
+      input_artifacts = ["SourceOutput", "PlanOutput"]
 
-      action {
-        name            = local.actions.commit
-        category        = "Build"
-        owner           = "AWS"
-        provider        = "CodeBuild"
-        version         = "1"
-        run_order       = 7
-        input_artifacts = ["SourceOutput", local.stage_cfg[env.value.key].plan]
-        configuration = {
-          ProjectName          = aws_codebuild_project.this["commit"].name
-          PrimarySource        = "SourceOutput"
-          EnvironmentVariables = jsonencode([for n, v in local.stage_cfg[env.value.key].commit_vars : { name = n, value = v, type = "PLAINTEXT" }])
-        }
+      configuration = {
+        ProjectName          = aws_codebuild_project.this["${each.key}-apply"].name
+        PrimarySource        = "SourceOutput"
+        EnvironmentVariables = jsonencode([for n, v in local.action_vars[each.key].apply : { name = n, value = v, type = "PLAINTEXT" }])
       }
     }
   }

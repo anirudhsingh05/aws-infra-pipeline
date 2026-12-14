@@ -1,9 +1,10 @@
 ############################################################################
-# IAM. Least privilege per step:
-#   meta  (Resolve, CommitBaseline): read pipeline history, clone the source. No target access.
-#   plan  (Plan):                    assume the environment target roles.
-#   apply (Apply, ApplyDestroy):     assume the environment target roles, read pipeline history.
-#   target (per environment):        manage only that environment's resources and state.
+# IAM. Least privilege per environment and step:
+#   <env>-plan, <env>-apply (CodeBuild): read their own pipeline's history,
+#                                        clone the source, assume their own
+#                                        environment's target role.
+#   target (per environment):            manage only that environment's resources and state.
+#   pipeline (CodePipeline):             start the builds, use the connection, move artifacts.
 ############################################################################
 
 data "aws_iam_policy_document" "codebuild_trust" {
@@ -22,19 +23,19 @@ data "aws_iam_policy_document" "codebuild_trust" {
 }
 
 resource "aws_iam_role" "codebuild" {
-  for_each           = toset(["meta", "plan", "apply"])
-  name               = "${var.name}-cb-${each.key}"
-  description        = "CodeBuild role for the ${each.key} steps of ${local.pipeline_name}"
+  for_each           = local.builds
+  name               = "${var.name}-${each.key}-codebuild"
+  description        = "CodeBuild role for the ${each.value.kind} step of ${local.pipeline_names[each.value.env]}"
   assume_role_policy = data.aws_iam_policy_document.codebuild_trust.json
 }
 
-data "aws_iam_policy_document" "codebuild_common" {
+data "aws_iam_policy_document" "codebuild" {
+  for_each = local.builds
+
   statement {
-    sid     = "Logs"
-    actions = ["logs:CreateLogStream", "logs:PutLogEvents"]
-    resources = [
-      for g in aws_cloudwatch_log_group.build : "${g.arn}:*"
-    ]
+    sid       = "Logs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.build[each.key].arn}:*"]
   }
 
   statement {
@@ -43,6 +44,7 @@ data "aws_iam_policy_document" "codebuild_common" {
     resources = [aws_s3_bucket.artifacts.arn, "${aws_s3_bucket.artifacts.arn}/*"]
   }
 
+  # The scripts need the full Git history (baseline diff), so the source is a full clone.
   statement {
     sid       = "FullClone"
     actions   = ["codeconnections:UseConnection", "codestar-connections:UseConnection"]
@@ -53,31 +55,19 @@ data "aws_iam_policy_document" "codebuild_common" {
       values   = [var.repository]
     }
   }
-}
 
-data "aws_iam_policy_document" "history" {
+  # The baseline and the run-order checks come from the pipeline's own history.
   statement {
     sid       = "PipelineHistory"
     actions   = ["codepipeline:ListActionExecutions", "codepipeline:GetPipelineExecution"]
-    resources = [local.pipeline_arn]
+    resources = [local.pipeline_arns[each.value.env]]
   }
-}
 
-data "aws_iam_policy_document" "assume_targets" {
   statement {
-    sid       = "AssumeEnvironmentRoles"
+    sid       = "AssumeEnvironmentRole"
     actions   = ["sts:AssumeRole"]
-    resources = values(local.target_role_arns)
+    resources = [local.target_role_arns[each.value.env]]
   }
-}
-
-data "aws_iam_policy_document" "codebuild" {
-  for_each = {
-    meta  = [data.aws_iam_policy_document.codebuild_common.json, data.aws_iam_policy_document.history.json]
-    plan  = [data.aws_iam_policy_document.codebuild_common.json, data.aws_iam_policy_document.assume_targets.json]
-    apply = [data.aws_iam_policy_document.codebuild_common.json, data.aws_iam_policy_document.assume_targets.json, data.aws_iam_policy_document.history.json]
-  }
-  source_policy_documents = each.value
 }
 
 resource "aws_iam_role_policy" "codebuild" {
@@ -91,20 +81,25 @@ resource "aws_iam_role_policy" "codebuild" {
 # Target roles (only for environments that did not bring their own)
 # --------------------------------------------------------------------------
 data "aws_iam_policy_document" "target_trust" {
+  for_each = local.managed_target_envs
+
   statement {
     actions = ["sts:AssumeRole"]
     principals {
-      type        = "AWS"
-      identifiers = [aws_iam_role.codebuild["plan"].arn, aws_iam_role.codebuild["apply"].arn]
+      type = "AWS"
+      identifiers = [
+        aws_iam_role.codebuild["${each.key}-plan"].arn,
+        aws_iam_role.codebuild["${each.key}-apply"].arn,
+      ]
     }
   }
 }
 
 resource "aws_iam_role" "target" {
   for_each           = local.managed_target_envs
-  name               = "${var.name}-tf-admin-${each.key}"
+  name               = "${var.name}-${each.key}-terraform"
   description        = "Terraform role for environment ${each.key}"
-  assume_role_policy = data.aws_iam_policy_document.target_trust.json
+  assume_role_policy = data.aws_iam_policy_document.target_trust[each.key].json
 }
 
 data "aws_iam_policy_document" "target" {
@@ -160,7 +155,7 @@ resource "aws_iam_role_policy" "target" {
 }
 
 # --------------------------------------------------------------------------
-# CodePipeline service role
+# CodePipeline service role (shared by the environment pipelines)
 # --------------------------------------------------------------------------
 data "aws_iam_policy_document" "pipeline_trust" {
   statement {
@@ -179,7 +174,7 @@ data "aws_iam_policy_document" "pipeline_trust" {
 
 resource "aws_iam_role" "pipeline" {
   name               = "${var.name}-codepipeline"
-  description        = "Service role of ${local.pipeline_name}"
+  description        = "Service role of the ${var.name} environment pipelines"
   assume_role_policy = data.aws_iam_policy_document.pipeline_trust.json
 }
 

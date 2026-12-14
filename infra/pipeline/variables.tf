@@ -1,7 +1,7 @@
 variable "name" {
-  description = "Name prefix for every pipeline resource (pipeline, CodeBuild projects, roles, buckets)."
+  description = "Name prefix for every pipeline resource (pipelines, CodeBuild projects, roles, buckets)."
   type        = string
-  default     = "pipeline-poc"
+  default     = "infra"
 
   validation {
     condition     = can(regex("^[a-z0-9][a-z0-9-]{2,30}$", var.name))
@@ -10,7 +10,7 @@ variable "name" {
 }
 
 variable "region" {
-  description = "AWS region of the pipeline, its CodeBuild projects and the artifact bucket."
+  description = "AWS region of the pipelines, their CodeBuild projects and the artifact bucket."
   type        = string
   default     = "ap-south-1"
 }
@@ -37,38 +37,40 @@ variable "branch" {
 }
 
 variable "terraform_version" {
-  description = "Terraform version installed by the buildspecs."
+  description = "Terraform version installed by ci/scripts/install-tools.sh."
   type        = string
   default     = "1.17.2"
 }
 
 variable "terragrunt_version" {
-  description = "Terragrunt version installed by the buildspecs (1.x)."
+  description = "Terragrunt version installed by ci/scripts/install-tools.sh (1.x)."
   type        = string
   default     = "1.2.3"
 }
 
 variable "environments" {
   description = <<-EOT
-    Ordered list of environments. One pipeline stage per entry, in this order.
-
-      key              short name, used in stage, namespace and artifact names (for example "dev")
-      stage_name       CodePipeline stage name. Do not change it later: the baseline is looked up by it.
-      env_path         Terragrunt root of the environment, relative to the repository root
-      target_role_arn  role Plan and Apply assume; leave "" to let this module create one in this account
-      target_account   account ID the role must belong to
-      bootstrap        true only for the environment's first run (selects every unit)
-      state_bucket     Terraform state bucket of the environment (used for the created target role)
+    Environments. Each one gets its own pipeline (<name>-<key>) with Source, Plan, Approval and Apply.
+      key                short name, used in resource names (for example "dev")
+      env_path           Terragrunt root of the environment, relative to the repository root
+      target_role_arn    role Plan and Apply assume; leave "" to let this module create one in this account
+      target_account     account ID the role must belong to
+      state_bucket       Terraform state bucket of the environment (used for the created target role)
+      bootstrap          true only for the environment's first run (plans every unit)
+      plan_variables     extra Plan action variables for one-off switches, for example
+                         { BASELINE_OVERRIDE = "<sha>" } or { FULL_MODE = "true" }
+      trigger_paths      file paths whose changes start the pipeline; default: the environment and modules/
       resource_prefixes  resource name prefixes the created target role may manage, by service
   EOT
   type = list(object({
     key             = string
-    stage_name      = string
     env_path        = string
     target_role_arn = optional(string, "")
     target_account  = string
-    bootstrap       = optional(bool, false)
     state_bucket    = string
+    bootstrap       = optional(bool, false)
+    plan_variables  = optional(map(string), {})
+    trigger_paths   = optional(list(string), [])
     resource_prefixes = optional(object({
       ecr = optional(list(string), [])
       s3  = optional(list(string), [])
@@ -79,6 +81,22 @@ variable "environments" {
   validation {
     condition     = length(var.environments) >= 1 && length(distinct([for e in var.environments : e.key])) == length(var.environments)
     error_message = "environments must contain at least one entry and keys must be unique."
+  }
+
+  validation {
+    condition     = alltrue([for e in var.environments : can(regex("^[a-z0-9][a-z0-9-]{1,15}$", e.key))])
+    error_message = "environment keys must be 2 to 16 lowercase letters, digits or hyphens."
+  }
+}
+
+variable "execution_mode" {
+  description = "CodePipeline execution mode. QUEUED runs one execution at a time per stage, in arrival order."
+  type        = string
+  default     = "QUEUED"
+
+  validation {
+    condition     = contains(["QUEUED", "SUPERSEDED"], var.execution_mode)
+    error_message = "execution_mode must be QUEUED or SUPERSEDED (PARALLEL would let two applies race on one environment)."
   }
 }
 

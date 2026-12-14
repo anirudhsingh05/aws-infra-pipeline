@@ -9,11 +9,10 @@ branch         = "main"
 environments = [
   {
     key            = "dev"
-    stage_name     = "Dev"
     env_path       = "environments/dev"
     target_account = "123456789012"
     state_bucket   = "infra-dev-tfstate-123456789012"
-    bootstrap      = true # first run only; set to false after the first successful CommitBaseline
+    bootstrap      = true # first run only; set to false after the first successful Apply
     resource_prefixes = {
       ecr = ["dev/"]
       s3  = ["infra-dev-"]
@@ -22,7 +21,6 @@ environments = [
   },
   {
     key            = "stage"
-    stage_name     = "Stage"
     env_path       = "environments/stage"
     target_account = "123456789012"
     state_bucket   = "infra-stage-tfstate-123456789012"
@@ -32,5 +30,7 @@ environments = [
       s3  = ["infra-stage-"]
       sqs = ["infra-stage-"]
     }
+    # One-off switches for the next run, removed afterwards, for example:
+    # plan_variables = { BASELINE_OVERRIDE = "0123456789abcdef0123456789abcdef01234567" }
   },
 ]

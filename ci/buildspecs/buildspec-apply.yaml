@@ -1,0 +1,43 @@
+---
+# APPLY stage of an environment pipeline. The logic lives in ci/scripts/; this file only wires
+# the CodeBuild phases.
+#
+# Apply runs after the single Approval and applies everything that Approval covered:
+#   1. the saved plans of the changed units (current commit)
+#   2. the saved destroy plans of units removed from the repository (baseline commit),
+#      dependents first. Nothing to destroy = this step is a no-op.
+# Its success completes the deployment: the commit becomes the environment's new baseline.
+#
+#   install    install-tools.sh   pinned, verified Terraform and Terragrunt
+#   pre_build  verify.sh          CodeBuild role only, nothing changes: checksums, hashes from
+#                                 pipeline variables, plan age, source fingerprint, plan files,
+#                                 run order and baseline checks from CodePipeline history
+#   build      apply.sh           target role: apply the changes, then the destroys
+#
+# Input artifacts: SourceOutput (primary), PlanOutput (secondary)
+# Project environment variables (set by infra/pipeline): ENV_PATH, TERRAFORM_VERSION,
+#   TERRAGRUNT_VERSION, TARGET_ROLE_ARN, TARGET_ACCOUNT_ID
+# Action environment variables (set by infra/pipeline on the Apply action):
+#   PIPELINE_NAME                name of this pipeline
+#   PIPELINE_EXECUTION_ID        #{codepipeline.PipelineExecutionId}
+#   EXPECTED_MANIFEST_SHA256     #{PlanVars.MANIFEST_SHA256}
+#   EXPECTED_PLAN_RESULT_SHA256  #{PlanVars.PLAN_RESULT_SHA256}
+#   PLAN_ARTIFACT_NAME           PlanOutput
+
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  install:
+    commands:
+      - bash ci/scripts/install-tools.sh
+
+  pre_build:
+    commands:
+      - bash ci/scripts/verify.sh
+
+  build:
+    commands:
+      - bash ci/scripts/apply.sh

@@ -10,7 +10,7 @@ help:
 	@echo "fmt        format Terraform and Terragrunt files"
 	@echo "fmt-check  fail if anything is not formatted"
 	@echo "validate   terraform validate every module and infra/pipeline"
-	@echo "lint       yamllint and syntax checks for the buildspecs"
+	@echo "lint       yamllint, and bash/python syntax of the buildspecs and ci/scripts"
 	@echo "check      fmt-check + validate + lint (what CI runs)"
 
 fmt:
